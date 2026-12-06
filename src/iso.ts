@@ -240,6 +240,91 @@ export class Iso {
     c.stroke();
   }
 
+  /** 任意の角度に回転した直方体（ローカル u: [-lu0..lu1], v: [-wv0..wv1] ではなく中心+サイズ版） */
+  boxRot(
+    cx: number,
+    cy: number,
+    len: number,
+    wid: number,
+    angle: number,
+    z0: number,
+    z1: number,
+    color: string,
+    st: BoxStyle = {},
+  ): void {
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const hl = len * 0.5;
+    const hw = wid * 0.5;
+    const pt = (u: number, v: number, z: number): V3 => [cx + u * c - v * s, cy + u * s + v * c, z];
+    const lw = st.stroke === false ? 0 : st.lw ?? this.lw;
+    // 4つの側面のうち、カメラ側 (nx + ny > 0) を向いている2面を描く
+    const faces: { a: [number, number]; b: [number, number]; nx: number; ny: number; col?: string }[] = [
+      { a: [hl, -hw], b: [hl, hw], nx: c, ny: s, col: st.sx },
+      { a: [-hl, hw], b: [-hl, -hw], nx: -c, ny: -s, col: st.sx },
+      { a: [hl, hw], b: [-hl, hw], nx: -s, ny: c, col: st.sy },
+      { a: [-hl, -hw], b: [hl, -hw], nx: s, ny: -c, col: st.sy },
+    ];
+    for (const f of faces) {
+      if (f.nx + f.ny <= 1e-4) continue;
+      // nx が大きいほど暗め (0.74)、ny が大きいほど明るめ (0.87)
+      const k = 0.74 + 0.13 * ((f.ny - f.nx + 1) * 0.5);
+      this.poly(
+        [pt(f.a[0], f.a[1], z0), pt(f.b[0], f.b[1], z0), pt(f.b[0], f.b[1], z1), pt(f.a[0], f.a[1], z1)],
+        f.col ?? shade(color, k),
+        lw,
+      );
+    }
+    this.poly(
+      [pt(-hl, -hw, z1), pt(hl, -hw, z1), pt(hl, hw, z1), pt(-hl, hw, z1)],
+      st.top ?? color,
+      lw,
+    );
+  }
+
+  /** 任意の角度に回転した水平矩形 */
+  rectZRot(cx: number, cy: number, len: number, wid: number, angle: number, z: number, fill: string | null, lw: number | null = this.lw): void {
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    const hl = len * 0.5;
+    const hw = wid * 0.5;
+    const pt = (u: number, v: number): V3 => [cx + u * c - v * s, cy + u * s + v * c, z];
+    this.poly([pt(-hl, -hw), pt(hl, -hw), pt(hl, hw), pt(-hl, hw)], fill, lw);
+  }
+
+  /** 回転した直方体のローカル側面 (+v側 または +u側) に矩形を描く（窓・ドア用） */
+  rectSideRot(
+    cx: number,
+    cy: number,
+    angle: number,
+    side: 'u+' | 'u-' | 'v+' | 'v-',
+    offset: number,
+    a0: number,
+    a1: number,
+    z0: number,
+    z1: number,
+    fill: string | null,
+    lw: number | null = this.lw,
+  ): void {
+    const c = Math.cos(angle);
+    const s = Math.sin(angle);
+    // カメラに向いている面だけ描く
+    let nx = 0, ny = 0;
+    if (side === 'u+') { nx = c; ny = s; }
+    else if (side === 'u-') { nx = -c; ny = -s; }
+    else if (side === 'v+') { nx = -s; ny = c; }
+    else { nx = s; ny = -c; }
+    if (nx + ny <= 1e-4) return;
+    const pt = (u: number, v: number, z: number): V3 => [cx + u * c - v * s, cy + u * s + v * c, z];
+    if (side === 'v+' || side === 'v-') {
+      const v = side === 'v+' ? offset : -offset;
+      this.poly([pt(a0, v, z0), pt(a1, v, z0), pt(a1, v, z1), pt(a0, v, z1)], fill, lw);
+    } else {
+      const u = side === 'u+' ? offset : -offset;
+      this.poly([pt(u, a0, z0), pt(u, a1, z0), pt(u, a1, z1), pt(u, a0, z1)], fill, lw);
+    }
+  }
+
   private cx(a: number, b: number): [number, number] {
     return [Math.max(a, this.clipX0), Math.min(b, this.clipX1)];
   }

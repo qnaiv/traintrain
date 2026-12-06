@@ -6,6 +6,7 @@ import { carColor, drawExterior, type ExtResult } from '../exterior.ts';
 import type { Game } from '../game.ts';
 import { C30, INK, Iso, hash, shade } from '../iso.ts';
 import { drawPerson, type Facing } from '../people.ts';
+import { buildTrack, type Track } from '../track.ts';
 import {
   curveV,
   NEAR,
@@ -116,106 +117,162 @@ export function pill(ctx: CanvasRenderingContext2D, x: number, y: number, text: 
   ctx.fillText(text, x, y + 0.5);
 }
 
+const trackCache = new WeakMap<Obstacle[][], Track>();
+export function trackOf(r: Run): Track {
+  let tr = trackCache.get(r.obstacles);
+  if (!tr) {
+    tr = buildTrack({
+      pos: POS,
+      obstacles: r.obstacles,
+      scenery: LINE.scenery,
+      platformCars: LINE.stations.map((s) => s.platformCars),
+    });
+    trackCache.set(r.obstacles, tr);
+  }
+  return tr;
+}
+
 // ---------------- 外 ----------------
-export function drawOutside(ctx: CanvasRenderingContext2D, r: Run, w: number, top: number, bottom: number, hits: Hit[], zoom = 1, focusX?: number): ExtResult {
+export function drawOutside(
+  ctx: CanvasRenderingContext2D,
+  r: Run,
+  w: number,
+  top: number,
+  bottom: number,
+  hits: Hit[],
+  zoom = 1,
+  focusX?: number,
+  overview = false,
+): ExtResult {
   const g = fakeGame(r);
-  const sec = r.phase === 'dwell' ? r.target : r.target - 1;
+  const track = trackOf(r);
+  const sec = Math.max(0, Math.min(LINE.sections.length - 1, r.phase === 'dwell' ? r.target : r.target - 1));
   const obs = r.obstacles[sec] ?? [];
   const labels: (() => void)[] = [];
   // ジャンプの着地点まで見えるように前を広げる
   const jp0 = jumpPlan(r);
   const res = drawExterior(ctx, g, w, top, bottom, {
-    ahead: jp0 ? Math.max(46, Math.min(80, jp0.land - r.x + 10)) : 46,
+    track,
+    overview,
+    viewRange: overview ? [POS[sec], POS[sec + 1]] : undefined,
+    ahead: jp0 ? Math.max(54, Math.min(84, jp0.land - r.x + 12)) : 54,
     zoom,
-    // 停車中は編成の真ん中、走行中は先頭の少し先を中心に寄る
-    focus: focusX ?? (r.phase === 'dwell' ? r.x - (r.cars * 12) / 2 : r.x + 4),
+    // 停車中は編成の真ん中、走行中は少し先を中心に寄る（次の障害物が見やすいように）
+    focus: focusX ?? (r.phase === 'dwell' ? r.x - (r.cars * 12) / 2 : r.x + 10),
     extra: (iso, put) => {
-      for (const o of obs) drawObstacle(iso, put, r, o, labels, hits);
+      for (const o of obs) drawObstacle(iso, put, r, o, labels, hits, track, overview);
       // 止まれない駅：ホームに工事の柵
       for (let i = 1; i < LINE.stations.length; i++) {
         if (roleOf(r, i) !== 'nostop') continue;
         const a = POS[i] + PLAT_LO + 1;
         const b = POS[i] + PLAT_HI - 1;
-        if (!iso.inX(a - 4, b + 4)) continue;
-        put((a + b) / 2, 2.3, () => {
-          for (let x = a; x <= b; x += 3) iso.box(x - 0.12, x + 0.12, 2.2, 2.44, 1.0, 2.1, '#3A3631');
-          iso.box(a, b, 2.2, 2.44, 1.6, 1.95, '#F3D27F');
-          for (let x = a; x < b; x += 2) iso.box(x, x + 1, 2.18, 2.46, 1.6, 1.95, '#1F1B16', { lw: iso.lw * 0.4 });
+        const mid = (a + b) / 2;
+        const pt = track.at(mid);
+        const [wx, wy, wz] = track.world(mid, 2.32, 0);
+        put(wx, wy, () => {
+          for (let x = a; x <= b; x += 3) {
+            const [px, py, pz] = track.world(x, 2.32, 0);
+            iso.boxRot(px, py, 0.24, 0.24, pt.angle, pz + 1.0, pz + 2.1, '#3A3631');
+          }
+          iso.boxRot(wx, wy, b - a, 0.24, pt.angle, wz + 1.6, wz + 1.95, '#F3D27F');
         });
-        labels.push(() => {
-          const [sx, sy] = iso.P((a + b) / 2, 3, 3.2);
-          pill(ctx, sx, sy - 6, 'ホーム工事中・止まれない（射出で届けよう）', '#2C47A0', '#FFFDF6', 11);
-        });
+        if (!overview || i === r.target) {
+          labels.push(() => {
+            const [sx, sy] = iso.P(...track.world(mid, 3, 3.2));
+            pill(ctx, sx, sy - 6, overview ? '止まれない駅' : 'ホーム工事中・止まれない（射出で届けよう）', '#2C47A0', '#FFFDF6', overview ? 10 : 11);
+          });
+        }
       }
       // 着地マット
       for (let i = 1; i < LINE.stations.length; i++) {
         const m = r.mats[i];
         const mw = matWidth(r);
-        if (!iso.inX(m.x - mw, m.x + mw)) continue;
-        put(m.x, 3.7, () => {
-          iso.box(m.x - mw / 2, m.x + mw / 2, 2.6, 4.9, 1.05, 1.28, i === r.target ? '#E4553A' : '#F08E78', { top: i === r.target ? '#F2C94C' : '#F3D27F' });
-          iso.label(m.x, 3.75, 1.35, '◎', 13, INK);
+        const pt = track.at(m.x);
+        const [mx, my, mz] = track.world(m.x, 3.75, 0);
+        put(mx, my, () => {
+          iso.boxRot(mx, my, mw, 2.3, pt.angle, mz + 1.05, mz + 1.28, i === r.target ? '#E4553A' : '#F08E78', { top: i === r.target ? '#F2C94C' : '#F3D27F' });
+          if (!overview) iso.label(mx, my, mz + 1.35, '◎', 13, INK);
         });
       }
       // ゴースト列車（ダイヤどおりの位置）
-      if (r.phase === "running" && !r.demo) {
+      if (r.phase === 'running' && !r.demo) {
         const gx = ghostX(r.clock);
-        if (iso.inX(gx - 12, gx) && Math.abs(gx - r.x) > 1) {
-          put(gx - 6, 0.01, () => {
+        if (Math.abs(gx - r.x) > 1) {
+          const pt = track.at(gx - 6);
+          put(pt.x, pt.y + 0.01, () => {
             ctx.globalAlpha = 0.32;
-            iso.box(gx - 11.7, gx - 0.3, -1.3, 1.3, 0.95, 3.85, '#8299E0', { lw: iso.lw * 0.8 });
+            iso.boxRot(pt.x, pt.y, 11.4, 2.6, pt.angle, pt.z + 0.95, pt.z + 3.85, '#8299E0', { lw: iso.lw * 0.8 });
             ctx.globalAlpha = 1;
           });
           labels.push(() => {
-            const [lx, ly] = iso.P(gx - 6, 0, 5.2);
+            const [lx, ly] = iso.P(pt.x, pt.y, pt.z + 5.2);
             pill(ctx, lx, ly, 'ダイヤ', '#CFD8F5', '#2C47A0', 10);
           });
         }
       }
       // ホームの候補
-      if (r.phase === 'dwell') {
+      if (r.phase === 'dwell' && !overview) {
         const stop = POS[r.target];
         r.candidates.forEach((c, i) => {
           const x = stop - 21 + i * 2.6;
           const y = 3.1 + (i % 2) * 0.9;
-          const picked = r.picked.has(c.id);
-          if (picked) return; // もう車内にいる
-          put(x, y, () => {
-            if (picked) {
-              const [cx, cy] = iso.P(x, y, 1.07);
-              iso.ell(cx, cy, 0.6 * iso.s * 1.22 * scaleOf(c), 0.6 * iso.s * 0.7 * scaleOf(c), 'rgba(111,195,160,0.7)', 1.5, '#2E8F62');
-            }
-            const h = sized(iso, x, y, 1.05, c, 'stand', 3, scaleOf(c));
-            labels.push(() => tagAt(ctx, h.hx, h.hy - h.hr * 1.6 - 4, KINDS[c.kind].ch + (picked ? '✓' : ''), picked ? '#6FC3A0' : c.kind === 'vip' ? '#E9B23E' : '#FFFDF6'));
+          if (r.picked.has(c.id)) return; // もう車内にいる
+          const [wx, wy, wz] = track.world(x, y, 1.05);
+          put(wx, wy, () => {
+            const h = sized(iso, wx, wy, wz, c, 'stand', 3, scaleOf(c));
+            labels.push(() => tagAt(ctx, h.hx, h.hy - h.hr * 1.6 - 4, KINDS[c.kind].ch, c.kind === 'vip' ? '#E9B23E' : '#FFFDF6'));
           });
         });
       }
     },
     after: (iso) => {
       // 屋根の上の客
-      const top = 0.95 + 2.9 * r.decks + 0.24 + r.z;
-      if (r.roof) {
+      const topOff = 0.95 + 2.9 * r.decks + 0.24 + r.z;
+      if (r.roof && !overview) {
         const riders = r.pax.filter((p) => r.spots[p.spot]?.deck === 2);
-        const x1 = r.x - 0.3;
-        iso.box(x1 - 10.5, x1 - 1.5, -1.1, -1.0, top, top + 0.5, '#9A9184', { lw: iso.lw * 0.6 });
+        const midS = r.x - 6;
+        const pt = track.at(midS);
+        const [rx1, ry1, rz1] = track.world(midS, -1.05, topOff);
+        const [rx2, ry2, rz2] = track.world(midS, 1.05, topOff);
+        iso.boxRot(rx1, ry1, 9.0, 0.1, pt.angle, rz1, rz1 + 0.5, '#9A9184', { lw: iso.lw * 0.6 });
         for (const p of riders) {
           const sp = r.spots[p.spot];
-          const wx = r.x - 12 + sp.x;
-          sized(iso, wx, sp.y, top, p, 'stand', 0, scaleOf(p) * 1.0);
+          const ws = r.x - 12 + sp.x;
+          const [px, py, pz] = track.world(ws, sp.y, topOff);
+          sized(iso, px, py, pz, p, 'stand', 0, scaleOf(p) * 1.0);
         }
-        iso.box(x1 - 10.5, x1 - 1.5, 1.0, 1.1, top, top + 0.5, '#9A9184', { lw: iso.lw * 0.6 });
+        iso.boxRot(rx2, ry2, 9.0, 0.1, pt.angle, rz2, rz2 + 0.5, '#9A9184', { lw: iso.lw * 0.6 });
       }
       // ロケット
-      if (r.mods.has('rocket')) {
-        const rx = r.x - r.cars * CAR_LEN + 0.6;
-        const z0 = top;
-        iso.cylinder(rx + 2.2, 0, z0, z0 + 0.1, 0.1, '#6B655C');
-        iso.box(rx, rx + 4.4, -0.55, 0.55, z0, z0 + 1.1, '#E4553A', { top: '#F08E78' });
-        iso.box(rx + 4.4, rx + 5.0, -0.35, 0.35, z0 + 0.2, z0 + 0.9, '#FFFDF6');
+      if (r.mods.has('rocket') && !overview) {
+        const rs = r.x - r.cars * CAR_LEN + 2.8;
+        const pt = track.at(rs);
+        const z0 = pt.z + topOff;
+        iso.cylinder(pt.x, pt.y, z0, z0 + 0.1, 0.1, '#6B655C');
+        iso.boxRot(pt.x, pt.y, 4.4, 1.1, pt.angle, z0, z0 + 1.1, '#E4553A', { top: '#F08E78' });
+        iso.boxRot(pt.x + 2.5 * pt.cos, pt.y + 2.5 * pt.sin, 0.6, 0.7, pt.angle, z0 + 0.2, z0 + 0.9, '#FFFDF6');
         if (r.phase === 'running' && r.notch > 4) {
           const f = 1.6 + Math.sin(r.time * 40) * 0.5 + (r.notch - 4) * 1.0;
-          iso.poly([[rx, -0.45, z0 + 0.1], [rx - f, 0, z0 + 0.55], [rx, 0.45, z0 + 1.0]], '#E9B23E', iso.lw);
-          iso.poly([[rx, -0.25, z0 + 0.3], [rx - f * 0.6, 0, z0 + 0.55], [rx, 0.25, z0 + 0.8]], '#E4553A', 0);
+          const bx = pt.x - 2.2 * pt.cos;
+          const by = pt.y - 2.2 * pt.sin;
+          iso.poly(
+            [
+              [bx + 0.45 * pt.sin, by - 0.45 * pt.cos, z0 + 0.1],
+              [bx - f * pt.cos, by - f * pt.sin, z0 + 0.55],
+              [bx - 0.45 * pt.sin, by + 0.45 * pt.cos, z0 + 1.0],
+            ],
+            '#E9B23E',
+            iso.lw,
+          );
+          iso.poly(
+            [
+              [bx + 0.25 * pt.sin, by - 0.25 * pt.cos, z0 + 0.3],
+              [bx - f * 0.6 * pt.cos, by - f * 0.6 * pt.sin, z0 + 0.55],
+              [bx - 0.25 * pt.sin, by + 0.25 * pt.cos, z0 + 0.8],
+            ],
+            '#E4553A',
+            0,
+          );
         }
       }
       // 予測の放物線（駅が近いとき、今急ブレーキしたら）
@@ -237,7 +294,8 @@ export function drawOutside(ctx: CanvasRenderingContext2D, r: Run, w: number, to
           ctx.fillStyle = wrong ? '#B53E28' : INK;
           for (let k = 1; k < 14; k++) {
             const t = (f.t * k) / 14;
-            const [px, py] = iso.P(x0 + f.vx * t, 0, z + f.vz * t - (9.8 * t * t) / 2);
+            const [wx, wy, wz] = track.world(x0 + f.vx * t, 0, z + f.vz * t - (9.8 * t * t) / 2);
+            const [px, py] = iso.P(wx, wy, wz);
             ctx.beginPath();
             ctx.arc(px, py, 2.1, 0, Math.PI * 2);
             ctx.fill();
@@ -245,11 +303,12 @@ export function drawOutside(ctx: CanvasRenderingContext2D, r: Run, w: number, to
           const lx = x0 + f.dist;
           const onPlat = lx >= stopX + PLAT_LO && lx <= stopX + PLAT_HI;
           const onMat = onPlat && Math.abs(lx - mat.x) <= matWidth(r) / 2;
-          const [cx, cy] = iso.P(lx, 0.4, onPlat ? 1.07 : 0);
+          const [lwx, lwy, lwz] = track.world(lx, 0.4, onPlat ? 1.07 : 0);
+          const [cx, cy] = iso.P(lwx, lwy, lwz);
           ctx.setLineDash([5, 4]);
-          iso.ell(cx, cy, 1.3 * iso.s * 1.22, 1.3 * iso.s * 0.7, wrong ? 'rgba(228,85,58,0.35)' : onMat ? 'rgba(111,195,160,0.65)' : onPlat ? 'rgba(233,178,62,0.5)' : 'rgba(228,85,58,0.3)', 2.4, wrong ? '#B53E28' : onMat ? '#2E6B53' : onPlat ? '#8A5D00' : '#B53E28');
+          iso.ell(cx, cy, Math.max(6, 1.3 * iso.s * 1.22), Math.max(4, 1.3 * iso.s * 0.7), wrong ? 'rgba(228,85,58,0.35)' : onMat ? 'rgba(111,195,160,0.65)' : onPlat ? 'rgba(233,178,62,0.5)' : 'rgba(228,85,58,0.3)', 2.4, wrong ? '#B53E28' : onMat ? '#2E6B53' : onPlat ? '#8A5D00' : '#B53E28');
           ctx.setLineDash([]);
-          iso.label(lx, 0.4, onPlat ? 1.9 : 0.9, wrong ? `${KINDS[p.kind].ch}✕` : KINDS[p.kind].ch, 11, wrong ? '#B53E28' : INK);
+          if (!overview) iso.label(lwx, lwy, lwz + 0.85, wrong ? `${KINDS[p.kind].ch}✕` : KINDS[p.kind].ch, 11, wrong ? '#B53E28' : INK);
         }
       }
       // 人間大砲の予測（ジャンプの瞬間に屋根の客が飛ぶ）
@@ -266,7 +325,8 @@ export function drawOutside(ctx: CanvasRenderingContext2D, r: Run, w: number, to
           ctx.fillStyle = '#B98ADB';
           for (let k = 1; k < 16; k++) {
             const t = (f.t * k) / 16;
-            const [px, py] = iso.P(x0 + f.vx * t, 0, z + f.vz * t - (9.8 * t * t) / 2);
+            const [wx, wy, wz] = track.world(x0 + f.vx * t, 0, z + f.vz * t - (9.8 * t * t) / 2);
+            const [px, py] = iso.P(wx, wy, wz);
             ctx.beginPath();
             ctx.arc(px, py, 2.1, 0, Math.PI * 2);
             ctx.fill();
@@ -274,38 +334,56 @@ export function drawOutside(ctx: CanvasRenderingContext2D, r: Run, w: number, to
           const lx = x0 + f.dist;
           const onPlat = lx >= POS[st] + PLAT_LO && lx <= POS[st] + PLAT_HI;
           const onMat = onPlat && Math.abs(lx - matC.x) <= matWidth(r) / 2;
-          const [cx, cy] = iso.P(lx, 0.4, onPlat ? 1.07 : 0);
+          const [lwx, lwy, lwz] = track.world(lx, 0.4, onPlat ? 1.07 : 0);
+          const [cx, cy] = iso.P(lwx, lwy, lwz);
           ctx.setLineDash([5, 4]);
-          iso.ell(cx, cy, 1.3 * iso.s * 1.22, 1.3 * iso.s * 0.7, onMat ? 'rgba(111,195,160,0.65)' : onPlat ? 'rgba(233,178,62,0.5)' : 'rgba(185,138,219,0.35)', 2.4, onMat ? '#2E6B53' : onPlat ? '#8A5D00' : '#7A4FA0');
+          iso.ell(cx, cy, Math.max(6, 1.3 * iso.s * 1.22), Math.max(4, 1.3 * iso.s * 0.7), onMat ? 'rgba(111,195,160,0.65)' : onPlat ? 'rgba(233,178,62,0.5)' : 'rgba(185,138,219,0.35)', 2.4, onMat ? '#2E6B53' : onPlat ? '#8A5D00' : '#7A4FA0');
           ctx.setLineDash([]);
         }
-        const [tx, ty] = iso.P(co.apexX, 0, co.apexZ + 7);
+        const [tx, ty] = iso.P(...track.world(co.apexX, 0, co.apexZ + 7));
         tagAt(ctx, tx, ty, r.meta.combos.cannon ? '人間大砲' : '頂点で何かが起きる…？', '#E8D8F4');
       }
       // ジャンプ：踏み切り台と着地の予測
       const jp = jumpPlan(r);
       if (jp) {
         if (!r.air) {
-          // 黄色い踏み切り台（線路の上）
           const rx = jp.from;
-          iso.poly([[rx - 5, -0.9, 0.3], [rx, -0.9, 1.5], [rx, 0.9, 1.5], [rx - 5, 0.9, 0.3]], '#F3D27F', iso.lw);
-          iso.poly([[rx, -0.9, 0.3], [rx, -0.9, 1.5], [rx, 0.9, 1.5], [rx, 0.9, 0.3]], '#C9A04A', iso.lw);
+          iso.poly(
+            [
+              track.world(rx - 5, -0.9, 0.3),
+              track.world(rx, -0.9, 1.5),
+              track.world(rx, 0.9, 1.5),
+              track.world(rx - 5, 0.9, 0.3),
+            ],
+            '#F3D27F',
+            iso.lw,
+          );
+          iso.poly(
+            [
+              track.world(rx, -0.9, 0.3),
+              track.world(rx, -0.9, 1.5),
+              track.world(rx, 0.9, 1.5),
+              track.world(rx, 0.9, 0.3),
+            ],
+            '#C9A04A',
+            iso.lw,
+          );
         }
-        // 電車の先頭の軌道（点線）
         const vz = r.air ? r.vz : jumpVz(r.v);
         const z0 = r.air ? r.z : 0;
         const T = (vz + Math.sqrt(vz * vz + 2 * 9.8 * z0)) / 9.8;
         ctx.fillStyle = 'rgba(46,107,83,0.85)';
         for (let k = 1; k < 18; k++) {
           const t = (T * k) / 18;
-          const [px, py] = iso.P(jp.from + r.v * t, 0, 1 + z0 + vz * t - 4.9 * t * t);
+          const [wx, wy, wz] = track.world(jp.from + r.v * t, 0, 1 + z0 + vz * t - 4.9 * t * t);
+          const [px, py] = iso.P(wx, wy, wz);
           ctx.beginPath();
           ctx.arc(px, py, 1.9, 0, Math.PI * 2);
           ctx.fill();
         }
-        const [lx, ly] = iso.P(jp.land, 0, 0.5);
+        const [lx, ly] = iso.P(...track.world(jp.land, 0, 0.5));
         ctx.setLineDash([6, 4]);
-        iso.ell(lx, ly, 2.4 * iso.s * 1.22, 1.2 * iso.s * 0.7, 'rgba(111,195,160,0.35)', 2.4, '#2E6B53');
+        iso.ell(lx, ly, Math.max(8, 2.4 * iso.s * 1.22), Math.max(5, 1.2 * iso.s * 0.7), 'rgba(111,195,160,0.35)', 2.4, '#2E6B53');
         ctx.setLineDash([]);
         const sec2 = r.phase === 'dwell' ? r.target : r.target - 1;
         const over = (r.obstacles[sec2] ?? []).filter((o) => o.state === 'wait' && o.x + o.len > jp.from && o.x < jp.land).length;
@@ -321,21 +399,29 @@ export function drawOutside(ctx: CanvasRenderingContext2D, r: Run, w: number, to
         const onPlat = POS.some((pos, i) => i > 0 && f.landX >= pos + PLAT_LO - slack && f.landX <= pos + PLAT_HI + slack);
         if (landed && !onPlat) {
           const k = (r.time - f.t - f.tLand) / 1.2;
-          const [sx, sy] = iso.P(f.landX, 0.4, 0);
+          const [sx, sy] = iso.P(...track.world(f.landX, 0.4, 0));
           ctx.globalAlpha = Math.max(0, 1 - k);
           iso.ell(sx, sy, 8 + k * 30, 3 + k * 12, 'rgba(255,253,246,0.9)', 1.4);
           ctx.globalAlpha = 1;
           continue;
         }
-        const h = sized(iso, landed ? f.landX : x, landed ? 0.6 : 0, landed ? 1.05 : zAir, f.pax, 'stand', landed ? 3 : ((Math.floor(t * 12) % 4) as Facing), scaleOf(f.pax) * (landed ? 1 : 1.6));
-        if (!landed) tagAt(ctx, h.hx + 24, h.hy - 14, 'わ〜っ！', '#FFFDF6');
+        const [fx, fy, fz] = track.world(landed ? f.landX : x, landed ? 0.6 : 0, landed ? 1.05 : zAir);
+        const h = sized(iso, fx, fy, fz, f.pax, 'stand', landed ? 3 : ((Math.floor(t * 12) % 4) as Facing), scaleOf(f.pax) * (landed ? 1 : 1.6));
+        if (!landed && !overview) tagAt(ctx, h.hx + 24, h.hy - 14, 'わ〜っ！', '#FFFDF6');
       }
       // 着地の結果
       for (const p of r.pops) {
         const k = (r.time - p.t) / 2.6;
         ctx.globalAlpha = 1 - k * k;
-        coinLabel(ctx, iso, p.x, 6 + k * 3, p.text, 17, p.good ? '#2E6B53' : '#B53E28');
+        const [wx, wy, wz] = track.world(p.x, 0, 6 + k * 3);
+        coinLabelAt(ctx, iso, wx, wy, wz, p.text, 17, p.good ? '#2E6B53' : '#B53E28');
         ctx.globalAlpha = 1;
+      }
+      // 引きモード時は次の駅の目印も出す
+      if (overview && r.phase === 'running') {
+        const nextStop = POS[Math.min(r.target, LINE.stations.length - 1)];
+        const [sx, sy] = iso.P(...track.world(nextStop, 0, 6));
+        pill(ctx, sx, sy - 14, `次は ${LINE.stations[Math.min(r.target, LINE.stations.length - 1)].name}`, '#E9B23E', INK, 11);
       }
       labels.forEach((f) => f());
     },
@@ -366,71 +452,107 @@ function tagAt(ctx: CanvasRenderingContext2D, x: number, y: number, text: string
   ctx.fillText(text, x, y - 7.5);
 }
 
-function drawObstacle(iso: Iso, put: (x: number, y: number, f: () => void) => void, r: Run, o: Obstacle, labels: (() => void)[], hits: Hit[]) {
-  // ジャンプで越える障害は、突破のヒントを出さない（電車と重ならないように）
+function drawObstacle(
+  iso: Iso,
+  put: (x: number, y: number, f: () => void) => void,
+  r: Run,
+  o: Obstacle,
+  labels: (() => void)[],
+  hits: Hit[],
+  track: Track,
+  overview = false,
+) {
   const jp = jumpPlan(r);
   const L: (() => void)[] = jp && o.x + o.len > jp.from && o.x < jp.land ? [] : labels;
   const ctx = iso.ctx;
   const age = r.time - o.t;
   const x = o.x;
-  if (!iso.inX(x - 8, x + o.len + 8)) return;
   const next = nextObstacle(r) === o;
+  const pt = track.at(x);
+
+  // 引きモード用：未通過の障害物にわかりやすいジオラマピンを出す
+  if (overview && o.state === 'wait') {
+    const mid = x + (o.len ? o.len / 2 : 0);
+    const [px, py, pz] = track.world(mid, 0, 4.5);
+    const bg =
+      o.kind === 'pole' || o.kind === 'deer' || o.kind === 'work'
+        ? '#E4553A'
+        : o.kind === 'tree'
+          ? '#E9B23E'
+          : o.kind === 'wave' || o.kind === 'flood'
+            ? '#5BB8C9'
+            : '#FFFDF6';
+    const fg = bg === '#E4553A' || bg === '#5BB8C9' ? '#FFFDF6' : INK;
+    L.push(() => {
+      const [sx, sy] = iso.P(px, py, pz);
+      pill(ctx, sx, sy - 6, OBS_INFO[o.kind].ch + (o.kind === 'curve' ? `${curveV(r)}` : ''), bg, fg, 10);
+    });
+  }
+
   if (o.kind === 'tree') {
     const rubble = LINE.scenery.includes('tunnel');
     const [c1, c2, c3] = rubble ? ['#A9A196', '#C9C2B6', '#8A8278'] : ['#8E6640', '#6FC3A0', '#4E9E7E'];
     if (o.state === 'wait') {
-      put(x, -1, () => {
+      const [wx, wy, wz] = track.world(x, -1, 0);
+      put(wx, wy, () => {
         if (rubble) {
-          // 天井から落ちたコンクリート片と鉄筋
-          iso.box(x - 1.2, x + 0.6, -2.4, 0.2, 0.1, 1.3, c1);
-          iso.box(x - 0.4, x + 1.4, 0.0, 2.6, 0.1, 0.9, c2);
-          iso.box(x - 0.9, x + 0.3, -1.0, 1.0, 1.3, 2.0, c3);
-          iso.line([x - 0.5, -1.6, 1.3], [x + 0.6, -2.4, 2.8], '#7A4A32', iso.lw * 1.3);
-          iso.line([x + 0.4, 1.0, 0.9], [x + 1.6, 1.6, 2.4], '#7A4A32', iso.lw * 1.3);
+          const [a1, b1] = track.world(x - 0.3, -1.1, 0);
+          const [a2, b2] = track.world(x + 0.5, 1.3, 0);
+          const [a3, b3] = track.world(x - 0.3, 0, 0);
+          iso.boxRot(a1, b1, 1.8, 2.6, pt.angle, wz + 0.1, wz + 1.3, c1);
+          iso.boxRot(a2, b2, 1.8, 2.6, pt.angle, wz + 0.1, wz + 0.9, c2);
+          iso.boxRot(a3, b3, 1.2, 2.0, pt.angle, wz + 1.3, wz + 2.0, c3);
         } else {
-          iso.box(x - 0.45, x + 0.45, -6.2, 2.8, 0.1, 0.95, c1);
-          iso.box(x - 0.5, x + 0.5, -7.0, -6.0, 0, 1.4, c1);
-          iso.box(x - 1.7, x + 1.5, -0.6, 2.2, 0.5, 1.9, c2);
-          iso.box(x - 1.1, x + 1.2, 1.9, 3.4, 0.4, 1.5, c3);
+          const [t1x, t1y] = track.world(x, -1.7, 0);
+          const [t2x, t2y] = track.world(x, -6.5, 0);
+          const [t3x, t3y] = track.world(x - 0.1, 0.8, 0);
+          const [t4x, t4y] = track.world(x + 0.05, 2.65, 0);
+          iso.boxRot(t1x, t1y, 0.9, 9.0, pt.angle, wz + 0.1, wz + 0.95, c1);
+          iso.boxRot(t2x, t2y, 1.0, 1.0, pt.angle, wz, wz + 1.4, c1);
+          iso.boxRot(t3x, t3y, 3.2, 2.8, pt.angle, wz + 0.5, wz + 1.9, c2);
+          iso.boxRot(t4x, t4y, 2.3, 1.5, pt.angle, wz + 0.4, wz + 1.5, c3);
         }
       });
-      if (next) L.push(() => {
-        const [sx, sy] = iso.P(x, -1, 5.5);
+      if (next && !overview) L.push(() => {
+        const [sx, sy] = iso.P(...track.world(x, -1, 5.5));
         pill(ctx, sx, sy - 14, `${treeNeed(r)}km/h以上で突き破れ`, '#E9B23E', INK, 11);
       });
     } else if (age < 1.2) {
-      // 木っ端（ガレキなら石くず）
       for (let i = 0; i < 12; i++) {
         const bx = x + 2 + hash(i, 3) * 10 * (age + 0.2);
         const by = -3 + hash(i, 4) * 6;
         const bz = 0.4 + hash(i, 5) * 5 * Math.sin(Math.min(1, age / 1.2) * Math.PI);
-        put(bx, by, () => iso.box(bx - 0.3, bx + 0.3, by - 0.15, by + 0.15, bz, bz + 0.3, i % 3 ? c1 : c2, { lw: iso.lw * 0.6 }));
+        const [wx, wy, wz] = track.world(bx, by, bz);
+        put(wx, wy, () => iso.box(wx - 0.3, wx + 0.3, wy - 0.15, wy + 0.15, wz, wz + 0.3, i % 3 ? c1 : c2, { lw: iso.lw * 0.6 }));
       }
     } else if (o.state === 'hit' && r.v < 0.1) {
-      put(x, -1, () => iso.box(x - 0.45, x + 0.45, 3.0, 6.0, 0.05, 0.8, c1));
+      const [wx, wy, wz] = track.world(x, 4.5, 0);
+      put(wx, wy, () => iso.boxRot(wx, wy, 0.9, 3.0, pt.angle, wz + 0.05, wz + 0.8, c1));
     }
   } else if (o.kind === 'work') {
-    // 工事区間：柵とコーン、線路の上の作業員（警笛で端へ退く）
     const evac = o.state !== 'wait' ? 1 : o.taps === 0 ? Math.min(1, (r.time - o.t) / WORK_EVAC) : 0;
-    put(x - 3, 2.6, () => {
+    const [bx, by, bz] = track.world(x + 4, 2.6, 0);
+    put(bx, by, () => {
       for (const cx of [x - 4, x - 1.5, x + 9, x + 11.5]) {
-        iso.box(cx - 0.35, cx + 0.35, 2.3, 2.9, 0, 0.25, '#E4553A');
-        iso.box(cx - 0.22, cx + 0.22, 2.4, 2.8, 0.25, 1.1, '#F39800', { top: '#FFFDF6' });
+        const [kx, ky, kz] = track.world(cx, 2.6, 0);
+        const kp = track.at(cx);
+        iso.boxRot(kx, ky, 0.7, 0.6, kp.angle, kz, kz + 0.25, '#E4553A');
+        iso.boxRot(kx, ky, 0.44, 0.4, kp.angle, kz + 0.25, kz + 1.1, '#F39800', { top: '#FFFDF6' });
       }
-      iso.box(x - 0.2, x + 8.2, 2.5, 2.7, 0.7, 1.15, '#F3D27F');
-      for (let k = 0; k < 8; k += 2) iso.box(x + k, x + k + 1, 2.48, 2.72, 0.7, 1.15, '#3A3631', { lw: iso.lw * 0.5 });
+      iso.boxRot(bx, by, 8.4, 0.2, pt.angle, bz + 0.7, bz + 1.15, '#F3D27F');
     });
     for (let i = 0; i < 2; i++) {
-      const wx = x + 2 + i * 3.5;
-      const wy = -0.8 + i * 1.4 + evac * (3.6 - i * 0.4);
-      put(wx, wy, () => worker(iso, wx, wy, o.state === 'wait' && o.taps > 0 ? Math.sin(r.time * 6 + i) : 0, evac > 0 && evac < 1 ? Math.sin(r.time * 22) * 0.15 : 0));
+      const ws = x + 2 + i * 3.5;
+      const wlat = -0.8 + i * 1.4 + evac * (3.6 - i * 0.4);
+      const [wx, wy, wz] = track.world(ws, wlat, 0);
+      put(wx, wy, () => worker(iso, wx, wy, wz, o.state === 'wait' && o.taps > 0 ? Math.sin(r.time * 6 + i) : 0, evac > 0 && evac < 1 ? Math.sin(r.time * 22) * 0.15 : 0));
     }
     if (o.state === 'wait' && o.taps > 0) {
-      const [cx, cy] = iso.P(x + 3.5, 0, 1);
-      const rr = 3 * iso.s;
+      const [cx, cy] = iso.P(...track.world(x + 3.5, 0, 1));
+      const rr = Math.max(12, 3 * iso.s);
       const reach = o.x - r.x <= WORK_REACH;
       if (reach || r.phase !== 'running') hits.push({ kind: 'obstacle', ref: o, x: cx, y: cy, r: Math.max(44, rr * 1.2) });
-      if (next) L.push(() => {
+      if (next && !overview) L.push(() => {
         if (reach) {
           ctx.setLineDash([7, 5]);
           iso.ell(cx, cy, rr, rr * 0.58, 'rgba(228,85,58,0.12)', 2.4, '#E4553A');
@@ -440,40 +562,39 @@ function drawObstacle(iso: Iso, put: (x: number, y: number, f: () => void) => vo
       });
     }
   } else if (o.kind === 'slope') {
-    // 坂：勾配標と、坂の区間の線路わきの帯
     const up = (o.dir ?? 1) > 0;
-    put(x, 2.2, () => {
-      iso.box(x - 0.08, x + 0.08, 2.1, 2.3, 0, 2.4, '#3A3631');
-      iso.box(x - 0.1, x + 0.1, 1.6, 2.8, 2.0, 2.9, '#FFFDF6');
-      iso.line([x, 1.75, up ? 2.15 : 2.75], [x, 2.65, up ? 2.75 : 2.15], '#3A3631', iso.lw * 1.6);
+    const [sx, sy, sz] = track.world(x, 2.2, 0);
+    put(sx, sy, () => {
+      iso.boxRot(sx, sy, 0.16, 0.2, pt.angle, sz, sz + 2.4, '#3A3631');
+      iso.boxRot(sx, sy, 0.2, 1.2, pt.angle, sz + 2.0, sz + 2.9, '#FFFDF6');
     });
-    put(x + o.len / 2, -2.4, () => {
+    const [mx, my] = track.world(x + o.len / 2, 0, 0);
+    put(mx, my, () => {
       const n = Math.ceil(o.len / 4);
       const col = up ? '228,85,58' : '91,184,201';
       for (let k = 0; k < n; k++) {
         const t = k / n;
         const a0 = 0.45 + 0.45 * (up ? t : 1 - t);
-        // 線路わきの帯と、レールの間の「く」の字（坂の向き）
-        iso.rectZ(x + k * 4, x + k * 4 + 2.6, -2.6, -2.1, 0.06, `rgba(${col},${a0})`, 0);
-        iso.rectZ(x + k * 4, x + k * 4 + 2.6, 2.1, 2.6, 0.06, `rgba(${col},${a0})`, 0);
-        const cx = x + k * 4 + 1.3;
+        const s0 = x + k * 4;
+        const s1 = s0 + 2.6;
+        iso.poly([track.world(s0, -2.6, 0.06), track.world(s1, -2.6, 0.06), track.world(s1, -2.1, 0.06), track.world(s0, -2.1, 0.06)], `rgba(${col},${a0})`, 0);
+        iso.poly([track.world(s0, 2.1, 0.06), track.world(s1, 2.1, 0.06), track.world(s1, 2.6, 0.06), track.world(s0, 2.6, 0.06)], `rgba(${col},${a0})`, 0);
+        const cx = s0 + 1.3;
         const tip = up ? 0.7 : -0.7;
-        iso.line([cx - tip, -0.9, 0.25], [cx + tip, 0, 0.25], `rgba(${col},${a0 + 0.1})`, iso.lw * 2.2);
-        iso.line([cx + tip, 0, 0.25], [cx - tip, 0.9, 0.25], `rgba(${col},${a0 + 0.1})`, iso.lw * 2.2);
+        iso.line(track.world(cx - tip, -0.9, 0.25), track.world(cx + tip, 0, 0.25), `rgba(${col},${a0 + 0.1})`, iso.lw * 2.2);
+        iso.line(track.world(cx + tip, 0, 0.25), track.world(cx - tip, 0.9, 0.25), `rgba(${col},${a0 + 0.1})`, iso.lw * 2.2);
       }
     });
-    if (next) L.push(() => {
-      const [sx, sy] = iso.P(x + o.len / 2, 0, 4);
-      pill(ctx, sx, sy - 10, up ? '上り坂：速さが落ちる' : '下り坂：勝手に速くなる', up ? '#F3D27F' : '#CFE6EE', INK, 11);
+    if (next && !overview) L.push(() => {
+      const [lx, ly] = iso.P(...track.world(x + o.len / 2, 0, 4));
+      pill(ctx, lx, ly - 10, up ? '上り坂：速さが落ちる' : '下り坂：勝手に速くなる', up ? '#F3D27F' : '#CFE6EE', INK, 11);
     });
   } else if (o.kind === 'flood') {
-    // 浸水区間：線路が水につかっている
-    put(x + o.len / 2, -2, () => {
-      iso.rectZ(x - 1, x + o.len + 1, -3.4, 3.4, 0.32, 'rgba(91,184,201,0.55)', 0);
-      for (let i = 0; i < 9; i++) {
-        const fx = x + ((i * 4.7 + r.time * 2) % o.len);
-        const fy = -2.6 + hash(i, 7) * 5.2;
-        iso.rectZ(fx, fx + 1.4, fy, fy + 0.12, 0.34, 'rgba(255,253,246,0.8)', 0);
+    const [mx, my] = track.world(x + o.len / 2, -2, 0);
+    put(mx, my, () => {
+      for (let s0 = x - 1; s0 < x + o.len + 1; s0 += 4) {
+        const s1 = Math.min(x + o.len + 1, s0 + 4);
+        iso.poly([track.world(s0, -3.4, 0.32), track.world(s1, -3.4, 0.32), track.world(s1, 3.4, 0.32), track.world(s0, 3.4, 0.32)], 'rgba(91,184,201,0.55)', 0);
       }
       if (o.state === 'hit' && r.time - o.t < 1.2) {
         const k = (r.time - o.t) / 1.2;
@@ -481,26 +602,31 @@ function drawObstacle(iso: Iso, put: (x: number, y: number, f: () => void) => vo
           const bx = o.t ? r.x + hash(i, 2) * 4 : x;
           const by = -2 + hash(i, 3) * 4;
           const bz = 0.4 + Math.sin(k * Math.PI) * (2 + hash(i, 4) * 3);
-          iso.box(bx - 0.25, bx + 0.25, by - 0.25, by + 0.25, bz, bz + 0.4, '#5BB8C9', { top: '#CFE6EE', lw: iso.lw * 0.5 });
+          const [wx, wy, wz] = track.world(bx, by, bz);
+          iso.box(wx - 0.25, wx + 0.25, wy - 0.25, wy + 0.25, wz, wz + 0.4, '#5BB8C9', { top: '#CFE6EE', lw: iso.lw * 0.5 });
         }
       }
     });
-    if (next) L.push(() => {
-      const [sx, sy] = iso.P(x + o.len / 2, 0, 4);
+    if (next && !overview) L.push(() => {
+      const [sx, sy] = iso.P(...track.world(x + o.len / 2, 0, 4));
       pill(ctx, sx, sy - 10, `浸水区間 ${FLOOD_V}km/h以下でそろそろと`, '#5BB8C9', '#FFFDF6', 12);
     });
   } else if (o.kind === 'pole') {
     if (o.state === 'wait') {
-      put(x, 0.5, () => {
-        iso.box(x - 0.2, x + 0.2, -2.9, -2.5, 0, 2.2, '#9A8064');
-        iso.box(x - 0.22, x + 0.22, -2.4, 4.2, 0.18, 0.6, '#9A8064');
-        iso.box(x - 0.1, x + 0.1, 3.0, 3.2, 0.6, 1.3, '#9A8064');
-        iso.line([x, -2.7, 2.2], [x - 2, -1.0, 6.8], '#3A3631', iso.lw * 1.2);
+      const [wx, wy, wz] = track.world(x, 0.5, 0);
+      put(wx, wy, () => {
+        const [p1x, p1y] = track.world(x, -2.7, 0);
+        const [p2x, p2y] = track.world(x, 0.9, 0);
+        const [p3x, p3y] = track.world(x, 3.1, 0);
+        iso.boxRot(p1x, p1y, 0.4, 0.4, pt.angle, wz, wz + 2.2, '#9A8064');
+        iso.boxRot(p2x, p2y, 0.44, 6.6, pt.angle, wz + 0.18, wz + 0.6, '#9A8064');
+        iso.boxRot(p3x, p3y, 0.2, 0.2, pt.angle, wz + 0.6, wz + 1.3, '#9A8064');
+        iso.line(track.world(x, -2.7, 2.2), track.world(x - 2, -1.0, 6.8), '#3A3631', iso.lw * 1.2);
       });
-      const [cx, cy] = iso.P(x, 0.5, 0.6);
-      const rr = 3.2 * iso.s;
+      const [cx, cy] = iso.P(...track.world(x, 0.5, 0.6));
+      const rr = Math.max(14, 3.2 * iso.s);
       hits.push({ kind: 'obstacle', ref: o, x: cx, y: cy, r: Math.max(44, rr * 1.2) });
-      L.push(() => {
+      if (!overview) L.push(() => {
         ctx.setLineDash([7, 5]);
         iso.ell(cx, cy, rr, rr * 0.58, 'rgba(228,85,58,0.12)', 2.4, '#E4553A');
         ctx.setLineDash([]);
@@ -510,9 +636,11 @@ function drawObstacle(iso: Iso, put: (x: number, y: number, f: () => void) => vo
       });
     } else if (age < 0.8) {
       const k = age / 0.8;
-      put(x, 4, () => iso.box(x - 0.22, x + 0.22, 3.4 + k * 2, 6.6 + k * 2, 0.18, 0.6, '#9A8064'));
+      const [wx, wy, wz] = track.world(x, 5 + k * 2, 0);
+      put(wx, wy, () => iso.boxRot(wx, wy, 0.44, 3.2, pt.angle, wz + 0.18, wz + 0.6, '#9A8064'));
     } else {
-      put(x, 6, () => iso.box(x - 0.22, x + 0.22, 5.4, 8.6, 0.05, 0.47, '#9A8064'));
+      const [wx, wy, wz] = track.world(x, 7, 0);
+      put(wx, wy, () => iso.boxRot(wx, wy, 0.44, 3.2, pt.angle, wz + 0.05, wz + 0.47, '#9A8064'));
     }
   } else if (o.kind === 'deer') {
     const run = o.state === 'cleared' ? Math.min(1, age / 0.9) : 0;
@@ -520,13 +648,15 @@ function drawObstacle(iso: Iso, put: (x: number, y: number, f: () => void) => vo
       for (let i = 0; i < 3; i++) {
         const dx = x + (i - 1) * 1.4;
         const dy = -0.6 + i * 0.6 + run * 9 * (i % 2 ? 1 : -1);
-        put(dx, dy, () => deer(iso, dx, dy, run > 0 ? Math.sin(r.time * 20) * 0.2 : 0));
+        const [wx, wy, wz] = track.world(dx, dy, 0);
+        const dp = track.at(dx);
+        put(wx, wy, () => deer(iso, wx, wy, wz, dp.angle, run > 0 ? Math.sin(r.time * 20) * 0.2 : 0));
       }
       if (o.state === 'wait') {
-        const [cx, cy] = iso.P(x, 0, 1);
-        const rr = 2.6 * iso.s;
+        const [cx, cy] = iso.P(...track.world(x, 0, 1));
+        const rr = Math.max(12, 2.6 * iso.s);
         hits.push({ kind: 'obstacle', ref: o, x: cx, y: cy, r: Math.max(44, rr * 1.2) });
-        L.push(() => {
+        if (!overview) L.push(() => {
           ctx.setLineDash([7, 5]);
           iso.ell(cx, cy, rr, rr * 0.6, 'rgba(228,85,58,0.1)', 2.2, '#E4553A');
           ctx.setLineDash([]);
@@ -538,48 +668,60 @@ function drawObstacle(iso: Iso, put: (x: number, y: number, f: () => void) => vo
     const ph = r.time % WAVE_PERIOD;
     const up = waveUp(r.time);
     const k = up ? Math.sin((ph / WAVE_UP) * Math.PI) : 0;
-    put(x + o.len / 2, -2, () => {
-      iso.rectZ(x - 2, x + o.len + 2, -9.5, 2.5, 0.25, 'rgba(91,184,201,' + (0.15 + k * 0.35) + ')', 0);
-      if (k > 0.05) {
-        iso.box(x, x + o.len, -9 + k * 4, -3 + k * 5.5, 0.2, 0.2 + k * 3.6, '#5BB8C9', { top: '#CFE6EE' });
-        for (let i = 0; i < 5; i++) {
-          const fx = x + (i + 0.5) * (o.len / 5);
-          iso.box(fx - 0.9, fx + 0.9, -3.3 + k * 5.5, -2.9 + k * 5.5, 0.2 + k * 3.6, 0.6 + k * 3.8, '#FFFDF6', { lw: iso.lw * 0.6 });
+    const [mx, my] = track.world(x + o.len / 2, -2, 0);
+    put(mx, my, () => {
+      for (let s0 = x - 2; s0 < x + o.len + 2; s0 += 4) {
+        const s1 = Math.min(x + o.len + 2, s0 + 4);
+        iso.poly([track.world(s0, -9.5, 0.25), track.world(s1, -9.5, 0.25), track.world(s1, 2.5, 0.25), track.world(s0, 2.5, 0.25)], 'rgba(91,184,201,' + (0.15 + k * 0.35) + ')', 0);
+        if (k > 0.05) {
+          const mp = track.at((s0 + s1) / 2);
+          const [wx, wy, wz] = track.world((s0 + s1) / 2, -6 + k * 4.75, 0);
+          iso.boxRot(wx, wy, s1 - s0, 6 + k * 1.5, mp.angle, wz + 0.2, wz + 0.2 + k * 3.6, '#5BB8C9', { top: '#CFE6EE' });
         }
       }
     });
-    if (next) L.push(() => {
-      const [sx, sy] = iso.P(x + o.len / 2, 0, 5);
+    if (next && !overview) L.push(() => {
+      const [sx, sy] = iso.P(...track.world(x + o.len / 2, 0, 5));
       pill(ctx, sx, sy - 10, up ? '波が来ている！' : `波が引いた！ 今のうち（${(WAVE_PERIOD - ph).toFixed(1)}秒）`, up ? '#E4553A' : '#6FC3A0', up ? '#FFFDF6' : INK, 12);
     });
   } else if (o.kind === 'curve') {
-    // 速度制限の標識と、区間の印
+    // 速度制限の標識と、カーブ区間のゼブラ帯（実際に曲がっている線路に沿って表示）
     for (const sx of [x, x + o.len]) {
-      put(sx, 2.0, () => {
-        iso.box(sx - 0.1, sx + 0.1, 1.95, 2.15, 0, 3.0, '#3A3631');
-        const [px, py] = iso.P(sx, 2.0, 3.8);
-        iso.ell(px, py, Math.max(9, 1.0 * iso.s), Math.max(9, 1.0 * iso.s), '#FFFDF6', 3, '#E4553A');
+      const sp = track.at(sx);
+      const [wx, wy, wz] = track.world(sx, 2.0, 0);
+      put(wx, wy, () => {
+        iso.boxRot(wx, wy, 0.2, 0.2, sp.angle, wz, wz + 3.0, '#3A3631');
+        const [px, py] = iso.P(wx, wy, wz + 3.8);
+        const rad = Math.max(8, 1.0 * iso.s);
+        iso.ell(px, py, rad, rad, '#FFFDF6', 2.5, '#E4553A');
         ctx.fillStyle = INK;
-        ctx.font = `900 ${Math.max(9, iso.s * 1.0)}px "Zen Maru Gothic", sans-serif`;
+        ctx.font = `900 ${Math.max(8, iso.s * 1.0)}px "Zen Maru Gothic", sans-serif`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(String(curveV(r)), px, py + 0.5);
       });
     }
-    put(x + o.len / 2, -1.5, () => {
-      for (let k = 0; k < o.len; k += 1) iso.rectZ(x + k, x + k + 1, -1.9, -1.5, 0.21, k % 2 ? '#1F1B16' : '#E9B23E', 0);
-      for (let k = 0; k < o.len; k += 1) iso.rectZ(x + k, x + k + 1, 1.5, 1.9, 0.21, k % 2 ? '#1F1B16' : '#E9B23E', 0);
+    const [mx, my] = track.world(x + o.len / 2, -1.5, 0);
+    put(mx, my, () => {
+      const step = overview ? 3 : 1.5;
+      for (let k = 0; k < o.len; k += step) {
+        const s0 = x + k;
+        const s1 = Math.min(x + o.len, s0 + step);
+        const col = Math.floor(k / step) % 2 ? '#1F1B16' : '#E9B23E';
+        iso.poly([track.world(s0, -1.9, 0.21), track.world(s1, -1.9, 0.21), track.world(s1, -1.5, 0.21), track.world(s0, -1.5, 0.21)], col, 0);
+        iso.poly([track.world(s0, 1.5, 0.21), track.world(s1, 1.5, 0.21), track.world(s1, 1.9, 0.21), track.world(s0, 1.9, 0.21)], col, 0);
+      }
     });
-    if (next) L.push(() => {
-      const [sx, sy] = iso.P(x + o.len / 2, 0, 5.0);
+    if (next && !overview) L.push(() => {
+      const [sx, sy] = iso.P(...track.world(x + o.len / 2, 0, 5.0));
       pill(ctx, sx, sy - 10, `急カーブ ${curveV(r)}km/h以下で通過`, '#FFFDF6', INK, 11);
     });
   }
 }
 
 /** 作業員（ヘルメットと反射ベスト）。wave は旗振り、shake は慌てて走る揺れ */
-function worker(iso: Iso, x: number, y: number, wave: number, shake: number) {
-  const z = Math.abs(shake);
+function worker(iso: Iso, x: number, y: number, z0: number, wave: number, shake: number) {
+  const z = z0 + Math.abs(shake);
   iso.box(x - 0.18, x + 0.18, y - 0.22, y + 0.22, z, z + 0.8, '#3A3631');
   iso.box(x - 0.24, x + 0.24, y - 0.3, y + 0.3, z + 0.8, z + 1.55, '#F39800');
   iso.box(x - 0.24, x + 0.24, y - 0.31, y + 0.31, z + 1.1, z + 1.22, '#F3D27F', { lw: iso.lw * 0.4 });
@@ -588,13 +730,21 @@ function worker(iso: Iso, x: number, y: number, wave: number, shake: number) {
   if (wave) iso.line([x, y + 0.3, z + 1.45], [x + wave * 0.4, y + 0.6, z + 2.4], '#E4553A', iso.lw * 1.6);
 }
 
-function deer(iso: Iso, x: number, y: number, hop: number) {
-  const z = Math.max(0, hop);
-  iso.box(x - 0.5, x + 0.5, y - 0.2, y + 0.2, 0.9 + z, 1.5 + z, '#B98A5E');
-  for (const [lx, ly] of [[-0.4, -0.12], [-0.4, 0.12], [0.4, -0.12], [0.4, 0.12]]) iso.box(x + lx - 0.06, x + lx + 0.06, y + ly - 0.06, y + ly + 0.06, z, 0.9 + z, '#8E6640', { lw: iso.lw * 0.5 });
-  iso.box(x + 0.45, x + 0.8, y - 0.14, y + 0.14, 1.4 + z, 2.0 + z, '#B98A5E');
-  iso.line([x + 0.6, y, 2.0 + z], [x + 0.5, y - 0.3, 2.6 + z], INK, iso.lw);
-  iso.line([x + 0.7, y, 2.0 + z], [x + 0.8, y + 0.3, 2.6 + z], INK, iso.lw);
+function deer(iso: Iso, x: number, y: number, z0: number, angle: number, hop: number) {
+  const z = z0 + Math.max(0, hop);
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  iso.boxRot(x, y, 1.0, 0.4, angle, z + 0.9, z + 1.5, '#B98A5E');
+  for (const [lx, ly] of [[-0.4, -0.12], [-0.4, 0.12], [0.4, -0.12], [0.4, 0.12]]) {
+    const wx = x + lx * c - ly * s;
+    const wy = y + lx * s + ly * c;
+    iso.box(wx - 0.06, wx + 0.06, wy - 0.06, wy + 0.06, z, z + 0.9, '#8E6640', { lw: iso.lw * 0.5 });
+  }
+  const hx = x + 0.62 * c;
+  const hy = y + 0.62 * s;
+  iso.boxRot(hx, hy, 0.35, 0.28, angle, z + 1.4, z + 2.0, '#B98A5E');
+  iso.line([hx, hy, z + 2.0], [hx - 0.1 * c + 0.3 * s, hy - 0.1 * s - 0.3 * c, z + 2.6], INK, iso.lw);
+  iso.line([hx + 0.1 * c, hy + 0.1 * s, z + 2.0], [hx + 0.2 * c - 0.3 * s, hy + 0.2 * s + 0.3 * c, z + 2.6], INK, iso.lw);
 }
 
 // ---------------- 上のバー：上段に全駅、下段に今の区間 ----------------
@@ -1002,8 +1152,8 @@ export function ejectZone(w: number, top: number) {
 export { hash };
 
 /** "¢12" をコインのアイコン付きで描く */
-function coinLabel(ctx: CanvasRenderingContext2D, iso: Iso, x: number, z: number, text: string, size: number, fill: string) {
-  const [sx, sy] = iso.P(x, 0, z);
+function coinLabelAt(ctx: CanvasRenderingContext2D, iso: Iso, x: number, y: number, z: number, text: string, size: number, fill: string) {
+  const [sx, sy] = iso.P(x, y, z);
   const parts = text.split(/(¢\d+)/).filter(Boolean);
   ctx.font = `900 ${size}px "Zen Maru Gothic", sans-serif`;
   ctx.textBaseline = 'middle';

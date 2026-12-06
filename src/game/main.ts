@@ -3,7 +3,7 @@
 import { DEST_COLORS } from '../data.ts';
 import * as S from './state.ts';
 import { hideCoach, setPaxLocator, setRewinder, startCoach, updateCoach } from './coach.ts';
-import { setCarPalette } from '../exterior.ts';
+import { resetDioramaCam, setCarPalette } from '../exterior.ts';
 import { makeDemo, stepDemo } from './demo.ts';
 import { BAR_H, bustURL, drawBar, drawInside, drawOutside, drawSection, drawSide, ejectZone, type Hit } from './draw.ts';
 import { isMuted, setIntensity, setScene, sfx, toggleMute, unlock } from './audio.ts';
@@ -277,6 +277,20 @@ function setMode(m: 'out' | 'in') {
 }
 $('btn-mode').addEventListener('click', () => setMode(mode === 'in' ? 'out' : 'in'));
 
+let overview = false;
+function setOverview(v: boolean) {
+  overview = v;
+  const btn = $('btn-view');
+  btn.classList.toggle('on', v);
+  btn.textContent = v ? '🚆 追従' : '🔭 区間全体';
+}
+$('btn-view').addEventListener('click', () => setOverview(!overview));
+window.addEventListener('keydown', (e) => {
+  if (e.key.toLowerCase() === 'v' && screen === 'run' && mode === 'out' && R.phase === 'running') {
+    setOverview(!overview);
+  }
+});
+
 // ---------- レバー ----------
 const lever = $('lever');
 /** 各段の位置（%） */
@@ -480,6 +494,8 @@ function startRun(tutorial = !meta.tutorialDone) {
   W.picked = 0;
   screen = 'run';
   setMode('out');
+  setOverview(false);
+  resetDioramaCam();
   resultShown = false;
   candKey = '';
   offerShown = null;
@@ -1459,7 +1475,8 @@ function frame(now: number) {
       // スロー中は飛んでいる客と電車の間を見る
       const fx = slowing && flying.length ? (R.x + Math.max(...flying.map((f) => f.x + f.vx * Math.min(f.tLand, R.time - f.t)))) / 2 : null;
       // 電車からのずれで追う（速く走っていても遅れない）
-      const offT = fx != null ? fx - R.x : R.phase === 'dwell' ? -(R.cars * 12) / 2 : 4;
+      const isOver = overview && R.phase === 'running';
+      const offT = fx != null ? fx - R.x : R.phase === 'dwell' ? -(R.cars * 12) / 2 : 10;
       camOff += (offT - camOff) * Math.min(1, dt * 4);
       // 停車中は電車が画面の真ん中に来るようにずらす
       let px = 0;
@@ -1473,7 +1490,7 @@ function frame(now: number) {
       pan.y += (py - pan.y) * k;
       ctx.save();
       ctx.translate(pan.x, pan.y);
-      const res = drawOutside(ctx, R, w, BAR_H, h - 2, hits, zoomS, R.x + camOff);
+      const res = drawOutside(ctx, R, w, BAR_H, h - 2, hits, zoomS, R.x + camOff, isOver);
       ctx.restore();
       trainBox = res.train && { x0: res.train.x0 + pan.x, x1: res.train.x1 + pan.x, y0: res.train.y0 + pan.y, y1: res.train.y1 + pan.y };
       for (const hh of hits) {

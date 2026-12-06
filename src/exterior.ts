@@ -5,6 +5,7 @@ import { carsOnPlatform, loadOfCar, mulberry32, randomLook, slotsPerCar, type Ga
 import { C30, hash, INK, Iso, shade } from './iso.ts';
 import { drawPerson } from './people.ts';
 import { decksOf } from './seats.ts';
+import { type Track } from './track.ts';
 
 const W0 = -11;
 const W1 = 11;
@@ -70,6 +71,10 @@ export interface ExtResult {
   train: { x0: number; y0: number; x1: number; y1: number };
   /** この描画で使った投影（障害のタップ判定などに使う） */
   iso: Iso;
+  /** 使ったコース（あれば） */
+  track?: Track;
+  /** 引きモードかどうか */
+  overview?: boolean;
 }
 
 /** 試作などで、台座の上に物を足すための口 */
@@ -84,11 +89,18 @@ export interface ExtOpts {
   focus?: number;
   /** すべての上に描く */
   after?: (iso: Iso) => void;
+  /** 曲がるジオラマ用のコース */
+  track?: Track;
+  /** 引きモード（区間全体など viewRange を画面に収める） */
+  overview?: boolean;
+  /** 引きモードで見せる距離範囲 [startS, endS] */
+  viewRange?: [number, number];
 }
 
 let smoothS = 0;
 
 export function drawExterior(ctx: CanvasRenderingContext2D, g: Game, w: number, top: number, bottom: number, opts: ExtOpts = {}): ExtResult {
+  if (opts.track) return drawCurvedDiorama(ctx, g, w, top, bottom, opts);
   const trainLen = g.stats.cars * CAR_LEN;
   const xb0 = g.x + (opts.ahead ?? AHEAD);
   const xa0 = g.x - trainLen - BEHIND;
@@ -538,3 +550,629 @@ function car(iso: Iso, x0: number, x1: number, bob: number, color: string, o: Ca
     }
   } else iso.box(x1, x1 + 0.6, -0.65, 0.65, zb + 0.25, zb + 2.45, '#3A3631');
 }
+
+// ==================== 曲がる街ジオラマ ====================
+
+let camS = 0;
+let camWx = 0;
+let camWy = 0;
+let camWz = 0;
+let camInit = false;
+
+export function resetDioramaCam(): void {
+  camInit = false;
+}
+
+function drawCurvedDiorama(
+  ctx: CanvasRenderingContext2D,
+  g: Game,
+  w: number,
+  top: number,
+  bottom: number,
+  opts: ExtOpts,
+): ExtResult {
+  const track = opts.track!;
+  const trainLen = g.stats.cars * CAR_LEN;
+  const overview = !!opts.overview;
+  const zoom = Math.max(0.5, Math.min(3, opts.zoom ?? 1));
+
+  let targetS: number;
+  let targetWx: number;
+  let targetWy: number;
+  let targetWz: number;
+  let xa: number;
+  let xb: number;
+
+  if (overview && opts.viewRange) {
+    // 区間全体（前の駅〜次の駅）が画面にぴったり収まるようにスケールと中心を自動計算
+    const [r0, r1] = opts.viewRange;
+    xa = Math.max(-16, r0 - 28);
+    xb = Math.min(track.total + 18, r1 + 18);
+    let minIx = Infinity, maxIx = -Infinity, minIy = Infinity, maxIy = -Infinity;
+    const step = 4;
+    for (let s = xa; s <= xb; s += step) {
+      for (const lat of [W0 - 1, W1 + 1]) {
+        const [wx, wy, wz] = track.world(s, lat, 0);
+        const ix = (wx - wy) * C30;
+        const iy = (wx + wy) * 0.5 - wz;
+        if (ix < minIx) minIx = ix;
+        if (ix > maxIx) maxIx = ix;
+        if (iy < minIy) minIy = iy;
+        if (iy > maxIy) maxIy = iy;
+      }
+    }
+    const spanIx = Math.max(20, maxIx - minIx);
+    const spanIy = Math.max(20, maxIy - minIy + DEPTH + 10);
+    const availW = Math.max(120, w - 40);
+    const availH = Math.max(120, bottom - top - 44);
+    targetS = Math.max(0.6, Math.min(8.5, availW / spanIx, availH / spanIy));
+    const midIx = (minIx + maxIx) / 2;
+    const midIy = (minIy + maxIy) / 2;
+    // midIx = (wx - wy)*C30, midIy = (wx + wy)*0.5 => wx, wy を逆算
+    const a = midIx / C30;
+    const b = midIy / 0.5;
+    targetWx = (a + b) / 2;
+    targetWy = (b - a) / 2;
+    targetWz = 0;
+  } else {
+    // 通常追従モード：電車＋前方の障害物がはっきり見える一定の縮尺を保つ
+    const ahead = opts.ahead ?? 48;
+    const xb0 = g.x + ahead;
+    const xa0 = g.x - trainLen - BEHIND;
+    const Lv = (xb0 - xa0) / zoom;
+    const byW = (w - 40) / ((Lv + 6) * C30);
+    const byH = (bottom - top - 30) / ((Lv + (W1 - W0)) * 0.5 + DEPTH + 7);
+    targetS = Math.min((w < 600 ? 6.4 : 9) * zoom, byW, byH * Math.max(1, zoom));
+
+    const focusS = opts.focus ?? (g.x + 6);
+    const cp = track.at(focusS);
+    targetWx = cp.x;
+    targetWy = cp.y;
+    targetWz = cp.z;
+    const halfSpan = Math.max(55, (w / Math.max(1.5, targetS)) * 0.95);
+    xa = focusS - halfSpan - trainLen;
+    xb = focusS + halfSpan + 24;
+  }
+
+  if (!camInit) {
+    camS = targetS;
+    camWx = targetWx;
+    camWy = targetWy;
+    camWz = targetWz;
+    camInit = true;
+  } else {
+    const k = overview ? 0.14 : 0.12;
+    camS += (targetS - camS) * k;
+    camWx += (targetWx - camWx) * 0.18;
+    camWy += (targetWy - camWy) * 0.18;
+    camWz += (targetWz - camWz) * 0.14;
+  }
+
+  const s = camS;
+  const cy = (top + bottom) / 2 + 6 + (overview ? 0 : Math.max(0, zoom - 1) * 14);
+  const iso = new Iso(
+    ctx,
+    s,
+    w / 2 - (camWx - camWy) * C30 * s,
+    cy - (camWx + camWy) * 0.5 * s + camWz * s,
+  );
+  const t = g.time;
+  const lowDetail = s < 2.2;
+  const segStep = lowDetail ? 6 : 4;
+
+  // 景色の区間
+  const segs = segments(g, xa, xb);
+  const kindAt = (x: number): Scenery => (segs.find((sg) => x >= sg[0] && x < sg[1]) ?? segs[segs.length - 1])[2];
+
+  // 台座の影・側面・上面をコースの帯に沿って描く
+  const samples: { s: number; kind: Scenery }[] = [];
+  for (let ss = xa; ss < xb; ss += segStep) {
+    samples.push({ s: ss, kind: kindAt(ss + segStep * 0.5) });
+  }
+  samples.push({ s: xb, kind: kindAt(xb - 0.01) });
+
+  // 台座の影（地面に落ちるドロップシャドウ）
+  ctx.fillStyle = 'rgba(31,27,22,0.11)';
+  ctx.beginPath();
+  for (let i = 0; i < samples.length; i++) {
+    const [wx, wy, wz] = track.world(samples[i].s, W1, -DEPTH);
+    const [px, py] = iso.P(wx, wy, wz);
+    if (i === 0) ctx.moveTo(px + 6, py + 10);
+    else ctx.lineTo(px + 6, py + 10);
+  }
+  for (let i = samples.length - 1; i >= 0; i--) {
+    const [wx, wy, wz] = track.world(samples[i].s, W0, -DEPTH);
+    const [px, py] = iso.P(wx, wy, wz);
+    ctx.lineTo(px + 6, py + 10);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // 台座の土台側面（手前側 W1 と終端 xb）
+  for (let i = 0; i < samples.length - 1; i++) {
+    const s0 = samples[i].s;
+    const s1 = samples[i + 1].s;
+    const kind = samples[i].kind;
+    const under = kind === 'tunnel';
+    const p0b = track.world(s0, W1, -DEPTH);
+    const p1b = track.world(s1, W1, -DEPTH);
+    const p0m = track.world(s0, W1, -2.8);
+    const p1m = track.world(s1, W1, -2.8);
+    const p0t = track.world(s0, W1, 0);
+    const p1t = track.world(s1, W1, 0);
+    iso.poly([p0b, p1b, p1m, p0m], under ? '#4F4A44' : '#7A5636', 0);
+    iso.poly([p0m, p1m, p1t, p0t], under ? '#7A746C' : '#A57A50', 0);
+    const p0g = track.world(s0, W1, -0.55);
+    const p1g = track.world(s1, W1, -0.55);
+    iso.poly([p0g, p1g, p1t, p0t], under ? '#5E5852' : '#9CC07F', 0);
+  }
+
+  // 終端断面 xb
+  {
+    const endKind = kindAt(xb - 0.01);
+    const under = endKind === 'tunnel';
+    const e0b = track.world(xb, W0, -DEPTH);
+    const e1b = track.world(xb, W1, -DEPTH);
+    const e0m = track.world(xb, W0, -2.8);
+    const e1m = track.world(xb, W1, -2.8);
+    const e0t = track.world(xb, W0, 0);
+    const e1t = track.world(xb, W1, 0);
+    iso.poly([e0b, e1b, e1m, e0m], under ? '#5E5852' : '#8E6640', 0);
+    iso.poly([e0m, e1m, e1t, e0t], under ? '#8C857B' : '#B98A5E', 0);
+    for (const b of BANDS[endKind]) {
+      iso.poly(
+        [
+          track.world(xb, b[0], b[2] - 0.55),
+          track.world(xb, b[1], b[2] - 0.55),
+          track.world(xb, b[1], b[2]),
+          track.world(xb, b[0], b[2]),
+        ],
+        b[4],
+        0,
+      );
+    }
+  }
+
+  // 台座の上面バンド（地形・海・砂浜・線路敷・道路）
+  for (let i = 0; i < samples.length - 1; i++) {
+    const s0 = samples[i].s;
+    const s1 = samples[i + 1].s;
+    const kind = samples[i].kind;
+    for (const band of BANDS[kind]) {
+      iso.poly(
+        [
+          track.world(s0, band[0], band[2]),
+          track.world(s1, band[0], band[2]),
+          track.world(s1, band[1], band[2]),
+          track.world(s0, band[1], band[2]),
+        ],
+        band[3],
+        0,
+      );
+    }
+    if (kind === 'coast') {
+      iso.poly(
+        [
+          track.world(s0, -6.3, -0.33),
+          track.world(s1, -6.3, -0.33),
+          track.world(s1, -6.0, -0.33),
+          track.world(s0, -6.0, -0.33),
+        ],
+        '#FFFDF6',
+        0,
+      );
+    }
+    if (kind === 'tunnel') {
+      iso.poly(
+        [
+          track.world(s0, -1.35, 0.3),
+          track.world(s1, -1.35, 0.3),
+          track.world(s1, -1.15, 0.3),
+          track.world(s0, -1.15, 0.3),
+        ],
+        '#C9A04A',
+        0,
+      );
+      iso.poly(
+        [
+          track.world(s0, 6.3, 0.01),
+          track.world(s1, 6.3, 0.01),
+          track.world(s1, 6.45, 0.01),
+          track.world(s0, 6.45, 0.01),
+        ],
+        '#E9B23E',
+        0,
+      );
+    }
+  }
+
+  // 台座の外周枠線
+  {
+    const c = ctx;
+    c.beginPath();
+    for (let i = 0; i < samples.length; i++) {
+      const [wx, wy, wz] = track.world(samples[i].s, W0, 0);
+      const [px, py] = iso.P(wx, wy, wz);
+      if (i === 0) c.moveTo(px, py);
+      else c.lineTo(px, py);
+    }
+    for (let i = samples.length - 1; i >= 0; i--) {
+      const [wx, wy, wz] = track.world(samples[i].s, W1, 0);
+      const [px, py] = iso.P(wx, wy, wz);
+      c.lineTo(px, py);
+    }
+    c.closePath();
+    c.strokeStyle = INK;
+    c.lineWidth = iso.lw;
+    c.lineJoin = 'round';
+    c.stroke();
+  }
+
+  // 枕木・道路の破線（通常追従時のみ細かく、引きモード時は粗く）
+  if (!lowDetail) {
+    for (let x = Math.ceil(xa / 1.5) * 1.5; x < xb; x += 1.5) {
+      const kind = kindAt(x);
+      if (kind === 'street') continue;
+      const p = track.at(x);
+      iso.rectZRot(p.x, p.y, 0.42, 3.0, p.angle, p.z + 0.05, kind === 'tunnel' ? '#5E5852' : '#9A8064', 0);
+    }
+  }
+  const dashGap = lowDetail ? 8 : 4;
+  for (let rd = Math.ceil(xa / dashGap) * dashGap; rd < xb; rd += dashGap) {
+    if (kindAt(rd) === 'tunnel') continue;
+    const [wx, wy, wz] = track.world(rd, 7.7, 0.01);
+    const p = track.at(rd);
+    iso.rectZRot(wx, wy, lowDetail ? 3.5 : 2.0, 0.14, p.angle, wz, '#FFFDF6', 0);
+  }
+
+  // レール2本（コースに沿って滑らかに曲がる）
+  for (let i = 0; i < samples.length - 1; i++) {
+    const s0 = samples[i].s;
+    const s1 = samples[i + 1].s;
+    for (const ry of [-0.64, 0.64]) {
+      iso.poly(
+        [
+          track.world(s0, ry - 0.08, 0.18),
+          track.world(s1, ry - 0.08, 0.18),
+          track.world(s1, ry + 0.08, 0.18),
+          track.world(s0, ry + 0.08, 0.18),
+        ],
+        '#6B655C',
+        0,
+      );
+    }
+  }
+
+  // 駅のホーム（平たいので先に描く）
+  g.pos.forEach((stop, i) => {
+    const st = g.line.stations[i];
+    const p0 = stop - st.platformCars * CAR_LEN - 0.5;
+    const p1 = stop + 4;
+    if (p1 < xa || p0 > xb) return;
+    const mid = (p0 + p1) / 2;
+    const len = p1 - p0;
+    const pt = track.at(mid);
+    const [hx, hy, hz] = track.world(mid, 3.7, 0);
+    iso.boxRot(hx, hy, len, 3.2, pt.angle, hz, hz + 1.05, '#E6DCC8');
+    const [yx, yy, yz] = track.world(mid, 2.45, 1.06);
+    iso.rectZRot(yx, yy, len, 0.22, pt.angle, yz, '#E9B23E', 0);
+  });
+
+  // 立体物キュー（ワールド奥行き wx + wy でソート）
+  const put = (wx: number, wy: number, f: () => void) => {
+    iso.push(wx + wy, f);
+  };
+
+  // 沿線の建物・木・トンネル壁
+  const cellStep = lowDetail ? 16 : CELL;
+  for (let i = Math.floor(xa / cellStep); i <= Math.floor(xb / cellStep); i++) {
+    const x = i * cellStep;
+    const mid = x + cellStep * 0.5;
+    const kind = kindAt(mid);
+    const pt = track.at(mid);
+    if (kind === 'tunnel') {
+      const [twx, twy, twz] = track.world(mid, -4.05, 0);
+      put(twx, twy, () => {
+        iso.boxRot(twx, twy, cellStep, 0.7, pt.angle, twz, twz + 6.8, '#E6DCC8', { top: '#B9B0A2' });
+      });
+      if (!lowDetail && i % 2 === 0) {
+        const [px, py, pz] = track.world(x + 1, 9.2, 0);
+        put(px, py, () => iso.boxRot(px, py, 0.8, 0.8, pt.angle, pz, pz + 2.2, '#9A9184', { top: '#B9B0A2' }));
+      }
+      continue;
+    }
+    // 奥側
+    if (kind === 'coast') {
+      if (!lowDetail && hash(i, 41) < 0.55) {
+        const ux = x + hash(i, 42) * cellStep;
+        const uy = -5.6 + hash(i, 43) * 1.8;
+        const [wx, wy, wz] = track.world(ux, uy, 0);
+        put(wx, wy, () => umbrellaAt(iso, wx, wy, wz, ['#E4553A', '#3F62CF', '#E9B23E'][i % 3]));
+      }
+      if (hash(i, 61) < 0.22) {
+        const bx = x + hash(i, 62) * 4 - ((t * 0.8) % cellStep);
+        const by = -9.6 + hash(i, 63) * 2.4;
+        const [wx, wy, wz] = track.world(bx, by, -0.35);
+        const bp = track.at(bx);
+        put(wx, wy, () => {
+          iso.boxRot(wx, wy, 4, 1.5, bp.angle, wz, wz + 0.6, '#FFFDF6');
+          iso.boxRot(wx, wy, 1.6, 1.0, bp.angle, wz + 0.6, wz + 1.45, i % 2 ? '#E4553A' : '#3F62CF');
+        });
+      }
+    } else {
+      if (hash(i, 81) < 0.28) {
+        const [wx, wy, wz] = track.world(mid, -7, 0);
+        put(wx, wy, () => treeAt(iso, wx, wy, wz, i));
+      } else {
+        const hLen = Math.min(cellStep - 1, 6.8 + hash(i, 82) * 1.2);
+        const hWid = kind === 'street' ? 5.6 : 5.0 + hash(i, 83) * 1.4;
+        const [wx, wy, wz] = track.world(mid, -8.2, 0);
+        const h = 3 + hash(i, 84) * 3;
+        const wall = WALLS[Math.floor(hash(i, 85) * 6)];
+        const roof = ROOFS[Math.floor(hash(i, 86) * 6)];
+        put(wx, wy, () => houseRot(iso, wx, wy, wz, hLen, hWid, pt.angle, h, wall, roof));
+      }
+    }
+    // 手前側
+    const kindF = hash(i, 91);
+    if (kindF < 0.38) {
+      const [wx, wy, wz] = track.world(x + 3, 10.0, 0);
+      put(wx, wy, () => treeAt(iso, wx, wy, wz, i + 7));
+    } else if (kindF < 0.52) {
+      const [wx, wy, wz] = track.world(mid, 9.8, 0);
+      put(wx, wy, () => iso.boxRot(wx, wy, cellStep - 1, 0.8, pt.angle, wz, wz + 0.9, '#4E9E7E'));
+    } else {
+      const hLen = Math.min(cellStep - 1, 5.8 + hash(i, 92) * 1.2);
+      const [wx, wy, wz] = track.world(mid, 10.6, 0);
+      const h = 2.3 + hash(i, 93) * 1.6;
+      const wall = WALLS[Math.floor(hash(i, 94) * 6)];
+      const roof = ROOFS[Math.floor(hash(i, 95) * 6)];
+      put(wx, wy, () => houseRot(iso, wx, wy, wz, hLen, 2.3, pt.angle, h, wall, roof));
+    }
+  }
+
+  // 架線柱
+  const poleGap = lowDetail ? 48 : 24;
+  for (let px = Math.ceil(xa / poleGap) * poleGap - 6; px < xb + 1; px += poleGap) {
+    if (kindAt(px) === 'tunnel') continue;
+    const pt = track.at(px);
+    const [wx, wy, wz] = track.world(px, -2.7, 0);
+    const [ax, ay, az] = track.world(px, -1.2, 0);
+    put(wx, wy, () => {
+      iso.boxRot(wx, wy, 0.36, 0.36, pt.angle, wz, wz + 7.4, '#9A8064');
+      iso.boxRot(ax, ay, 0.2, 3.0, pt.angle, az + 6.9, az + 7.15, '#9A8064');
+    });
+  }
+
+  // 駅の小物と待ち客
+  g.pos.forEach((stop, i) => {
+    const st = g.line.stations[i];
+    const p0 = stop - st.platformCars * CAR_LEN - 0.5;
+    if (stop + 6 < xa || p0 > xb) return;
+    const pt = track.at(stop - 7);
+    const [sx, sy, sz] = track.world(stop - 7, 4.95, 1.05);
+    put(sx, sy, () => {
+      const [p1x, p1y] = track.world(stop - 9.1, 4.95, 1.05);
+      const [p2x, p2y] = track.world(stop - 4.9, 4.95, 1.05);
+      iso.boxRot(p1x, p1y, 0.2, 0.2, pt.angle, sz, sz + 1.95, '#3A3631');
+      iso.boxRot(p2x, p2y, 0.2, 0.2, pt.angle, sz, sz + 1.95, '#3A3631');
+      iso.boxRot(sx, sy, 4.8, 0.16, pt.angle, sz + 1.3, sz + 2.2, '#FFFDF6');
+      iso.label(sx, sy, sz + 1.75, st.name, Math.max(9, Math.min(12, s * 2)));
+    });
+    // 停止位置目標
+    const stPt = track.at(stop);
+    const [tx, ty, tz] = track.world(stop, 2.6, 1.05);
+    put(tx, ty, () => {
+      iso.boxRot(tx, ty, 0.16, 0.16, stPt.angle, tz, tz + 1.35, '#3A3631');
+      iso.boxRot(tx, ty, 0.16, 0.76, stPt.angle, tz + 1.35, tz + 1.95, i === g.target ? '#E4553A' : '#FFFDF6');
+    });
+    if (!lowDetail) {
+      let n = 0;
+      if (i === g.target) n = g.phase === 'running' ? Math.round(st.demand * 0.8) : g.waiting;
+      else if (i > g.target) n = Math.round(st.demand * 0.5);
+      else n = 3;
+      for (let k = 0; k < Math.min(n, 45); k++) {
+        const px = p0 + 1.5 + hash(i * 97 + k, 31) * (stop - p0 - 4);
+        const py = 3.0 + hash(i * 97 + k, 32) * 2.0;
+        if (px < xa || px > xb) continue;
+        const [wx, wy, wz] = track.world(px, py, 1.05);
+        put(wx, wy, () => drawPerson(iso, wx, wy, wz, lookOf(i * 1000 + k), { pose: 'stand', facing: 3 }));
+      }
+    }
+  });
+
+  // 道路の車
+  if (!lowDetail) {
+    for (let lane = 0; lane < 2; lane++) {
+      const speed = lane ? -9 : 11;
+      const gap = 26;
+      const off = (t * speed) % gap;
+      for (let k = Math.floor((xa - off) / gap) - 1; k <= Math.ceil((xb - off) / gap); k++) {
+        if (hash(k, 70 + lane) < 0.35) continue;
+        const ax = k * gap + off + hash(k, 72) * 6;
+        if (ax < xa || ax > xb || kindAt(ax) === 'tunnel') continue;
+        const y0 = lane ? 8.35 : 7.05;
+        const cp = track.at(ax + 2);
+        const [wx, wy, wz] = track.world(ax + 2, y0, 0);
+        const col = ['#3F62CF', '#FFFDF6', '#E9B23E', '#E4553A', '#6FC3A0'][Math.floor(hash(k, 74 + lane) * 5)];
+        put(wx, wy, () => {
+          iso.boxRot(wx, wy, 4, 1.05, cp.angle, wz + 0.25, wz + 1.05, col);
+          iso.boxRot(wx, wy, 1.9, 0.89, cp.angle, wz + 1.05, wz + 1.6, '#CFE6EE');
+        });
+      }
+    }
+  }
+
+  // 電車（各車両ごとにコースの位置・角度で描画）
+  const atStation = g.phase === 'dwell' || g.phase === 'adjust';
+  const onPlat = atStation ? carsOnPlatform(g) : g.stats.cars;
+  const decks = decksOf(g.stats);
+  const lift = (g as unknown as { lift?: number }).lift ?? 0;
+  const bob = (g.v > 0.5 && lift <= 0 ? Math.sin(t * 9) * 0.03 : 0) + lift;
+  const per = slotsPerCar(g);
+  let tx0 = Infinity, ty0 = Infinity, tx1 = -Infinity, ty1 = -Infinity;
+
+  for (let k = 0; k < g.stats.cars; k++) {
+    const x1 = g.x - k * CAR_LEN - (k ? 0.3 : 0);
+    const x0 = g.x - (k + 1) * CAR_LEN + 0.3;
+    const midS = (x0 + x1) / 2;
+    const len = x1 - x0;
+    const pt = track.at(midS);
+    const load = per > 0 ? loadOfCar(g, k) / per : 0;
+
+    if (lift > 0.05) {
+      put(pt.x, pt.y, () => {
+        const k2 = Math.max(0.35, 1 - lift / 14);
+        const [ax, ay] = iso.P(pt.x, pt.y, pt.z + 0.32);
+        iso.ell(ax, ay, (len / 2) * iso.s * 0.95 * k2, 1.4 * iso.s * 0.5 * k2, `rgba(31,27,22,${0.22 * k2})`, 0);
+      });
+    }
+    const depthBias = lift > 0.3 ? 1e7 : 0;
+    iso.push(pt.x + pt.y + depthBias, () =>
+      carRot(iso, pt.x, pt.y, pt.z + bob, pt.angle, len, carColor(k), {
+        lead: k === 0,
+        decks,
+        doors: g.stats.doorsPerCar,
+        ac: Math.min(4, g.stats.levels['cooler'] ?? 0),
+        panta: k % 2 === 0,
+        load,
+        open: atStation && k < onPlat ? g.doorAnim : 0,
+        cut: atStation && k >= onPlat,
+        lowDetail,
+      }),
+    );
+
+    const carTop = pt.z + 0.95 + 2.9 * decks + 0.8 + lift;
+    for (const ds of [-len * 0.5, len * 0.5]) {
+      for (const dl of [-1.3, 1.3]) {
+        for (const dz of [pt.z, carTop]) {
+          const wx = pt.x + ds * pt.cos - dl * pt.sin;
+          const wy = pt.y + ds * pt.sin + dl * pt.cos;
+          const [sx, sy] = iso.P(wx, wy, dz);
+          tx0 = Math.min(tx0, sx);
+          tx1 = Math.max(tx1, sx);
+          ty0 = Math.min(ty0, sy);
+          ty1 = Math.max(ty1, sy);
+        }
+      }
+    }
+  }
+
+  opts.extra?.(iso, put);
+  iso.flush();
+
+  // 架線
+  if (!lowDetail) {
+    const wzOff = Math.max(6.8, 0.95 + 2.9 * decks + 1.6);
+    for (let i = 0; i < samples.length - 1; i++) {
+      if (samples[i].kind === 'tunnel') continue;
+      const p0 = track.at(samples[i].s);
+      const p1 = track.at(samples[i + 1].s);
+      iso.line([p0.x, p0.y, p0.z + wzOff], [p1.x, p1.y, p1.z + wzOff], '#6B655C', Math.max(0.8, iso.lw * 0.8));
+    }
+  }
+
+  opts.after?.(iso);
+  return { train: { x0: tx0 - 6, y0: ty0 - 6, x1: tx1 + 6, y1: ty1 + 6 }, iso, track, overview };
+}
+
+function treeAt(iso: Iso, wx: number, wy: number, wz: number, seed: number): void {
+  const c = hash(seed, 3) < 0.5 ? '#6FC3A0' : '#4E9E7E';
+  iso.shadow(wx, wy, wz, 1.2, 0.15);
+  iso.box(wx - 0.22, wx + 0.22, wy - 0.22, wy + 0.22, wz, wz + 1.4, '#8E6640');
+  iso.box(wx - 1.2, wx + 1.2, wy - 1.2, wy + 1.2, wz + 1.4, wz + 3.0, c);
+  iso.box(wx - 0.7, wx + 0.7, wy - 0.7, wy + 0.7, wz + 3.0, wz + 4.0, shade(c, 1.08));
+}
+
+function umbrellaAt(iso: Iso, wx: number, wy: number, wz: number, color: string): void {
+  iso.box(wx - 0.05, wx + 0.05, wy - 0.05, wy + 0.05, wz, wz + 2.0, '#FFFDF6', { lw: iso.lw * 0.5 });
+  const [sx, sy] = iso.P(wx, wy, wz + 2.0);
+  iso.ell(sx, sy, 1.25 * iso.s, 0.62 * iso.s, color, iso.lw * 0.7);
+}
+
+function houseRot(
+  iso: Iso,
+  wx: number,
+  wy: number,
+  wz: number,
+  len: number,
+  wid: number,
+  angle: number,
+  h: number,
+  wall: string,
+  roof: string,
+): void {
+  iso.boxRot(wx, wy, len, wid, angle, wz, wz + h, wall);
+  // 寄棟風の屋根（少し上をすぼめた2段目で表現）
+  iso.boxRot(wx, wy, len + 0.5, wid + 0.5, angle, wz + h, wz + h + 0.35, roof);
+  iso.boxRot(wx, wy, len * 0.7, wid * 0.55, angle, wz + h + 0.35, wz + h + 0.85, shade(roof, 1.08));
+}
+
+function carRot(
+  iso: Iso,
+  wx: number,
+  wy: number,
+  zBase: number,
+  angle: number,
+  len: number,
+  color: string,
+  o: CarOpts & { lowDetail?: boolean },
+): void {
+  const zb = zBase + 0.95;
+  const top = zb + 2.9 * o.decks;
+  // 台車・床下
+  iso.boxRot(wx, wy, len - 1.2, 2.3, angle, zb - 0.35, zb, '#3A3631');
+  // 車体
+  iso.boxRot(wx, wy, len, 2.6, angle, zb, top, color);
+  // 側面の白い帯
+  iso.rectSideRot(wx, wy, angle, 'v+', 1.31, -len * 0.48, len * 0.48, zb + 0.3, zb + 0.55, '#FFFDF6', 0);
+
+  if (!o.lowDetail) {
+    const dxs: number[] = [];
+    for (let j = 0; j < o.doors; j++) dxs.push(-len * 0.5 + ((j + 0.5) * len) / o.doors);
+    const dw = Math.min(0.6, (len / o.doors) * 0.3);
+    for (let d = 0; d < o.decks; d++) {
+      const zf = zb + d * 2.9;
+      const edges: number[] = [-len * 0.5 + 0.5];
+      if (d === 0) for (const dx of dxs) edges.push(dx - dw - 0.15, dx + dw + 0.15);
+      edges.push(len * 0.5 - 0.5);
+      for (let e = 0; e + 1 < edges.length; e += 2) {
+        if (edges[e + 1] - edges[e] < 0.6) continue;
+        iso.rectSideRot(wx, wy, angle, 'v+', 1.31, edges[e], edges[e + 1], zf + 1.55, zf + 2.45, '#CFE6EE', iso.lw * 0.7);
+      }
+    }
+    for (const dx of dxs) {
+      iso.rectSideRot(wx, wy, angle, 'v+', 1.31, dx - dw, dx + dw, zb + 0.1, zb + 2.35, shade(color, 0.8), iso.lw * 0.7);
+      if (o.open > 0) {
+        iso.rectSideRot(wx, wy, angle, 'v+', 1.32, dx - dw * 0.85 * o.open, dx + dw * 0.85 * o.open, zb + 0.15, zb + 2.3, '#2B2F45', 0);
+      }
+    }
+  }
+
+  // 屋根とクーラー
+  iso.boxRot(wx, wy, len - 0.5, 2.3, angle, top, top + 0.24, '#EDE6D8');
+  if (!o.lowDetail) {
+    for (let a = 0; a < o.ac; a++) {
+      const u = -len * 0.5 + 1.9 + (a * (len - 3.2)) / Math.max(1, o.ac - 0.0001);
+      const c = Math.cos(angle);
+      const s = Math.sin(angle);
+      iso.boxRot(wx + u * c, wy + u * s, 1.5, 1.6, angle, top + 0.24, top + 0.75, '#CFE6EE');
+    }
+    if (o.panta) {
+      const u = -len * 0.2;
+      const c = Math.cos(angle);
+      const s = Math.sin(angle);
+      const px = wx + u * c;
+      const py = wy + u * s;
+      iso.boxRot(px, py, 1.2, 1.0, angle, top + 0.24, top + 0.42, '#6B655C');
+      iso.line([px - 0.5 * c, py - 0.5 * s, top + 0.42], [px, py, top + 1.5]);
+      iso.line([px + 0.5 * c, py + 0.5 * s, top + 0.42], [px, py, top + 1.5]);
+      iso.line([px + 0.9 * s, py - 0.9 * c, top + 1.5], [px - 0.9 * s, py + 0.9 * c, top + 1.5], INK, iso.lw * 1.2);
+    }
+  }
+  if (o.lead) {
+    iso.rectSideRot(wx, wy, angle, 'u+', len * 0.5 + 0.01, -1.0, 1.0, zb + 1.6, zb + 2.6, '#CFE6EE', iso.lw * 0.7);
+    iso.rectSideRot(wx, wy, angle, 'u+', len * 0.5 + 0.01, -0.5, 0.5, zb + 2.67, zb + 2.89, '#3A3631', 0);
+  }
+}
+
