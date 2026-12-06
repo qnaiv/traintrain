@@ -95,6 +95,9 @@
       main { position: relative; flex: 1; min-height: 0; }
       canvas { display: block; width: 100%; height: 100%; touch-action: none; }
       #btn-mode { position: absolute; right: 10px; top: 112px; min-width: 88px; height: 40px; padding: 0 12px; border: 2px solid var(--ink); border-radius: 999px; background: var(--card); font-weight: 900; font-size: 14px; box-shadow: 0 3px 0 var(--ink); }
+      #btn-view { position: absolute; right: 10px; top: 158px; height: 34px; padding: 0 11px; border: 2px solid var(--ink); border-radius: 999px; background: #FFFDF6; font-weight: 900; font-size: 12px; box-shadow: 0 2px 0 var(--ink); z-index: 3; }
+      #btn-view.on { background: var(--mustard); }
+      body.dwell #btn-view, body.inside #btn-view { display: none; }
       #toasts { position: absolute; top: 114px; left: 12px; right: 110px; display: flex; flex-direction: column; gap: 5px; align-items: flex-start; pointer-events: none; }
       .cn { white-space: nowrap; display: inline-block; }
       .coin { display: inline-block; width: .95em; height: .95em; margin: 0 .14em -.12em 0; border: 2px solid var(--ink); border-radius: 50%; background: radial-gradient(circle at 35% 32%, #fff3b8 0 18%, #f2c94c 19% 62%, #d49a1c 63%); box-shadow: inset 0 0 0 1.5px #f8dc7a; vertical-align: baseline; box-sizing: border-box; }
@@ -538,6 +541,7 @@
       <main>
         <canvas id="view"></canvas>
         <button id="btn-mode" type="button">車内 ▶</button>
+        <button id="btn-view" type="button">🔭 区間全体</button>
         <button id="btn-map" type="button">路線図</button>
         <button id="btn-reverse" type="button" hidden>◀ 押している間バック</button>
         
